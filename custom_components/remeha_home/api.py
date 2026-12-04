@@ -136,20 +136,23 @@ class RemehaHomeAPI:
         response.raise_for_status()
         return await response.json()
 
-    async def async_get_consumption_data_for_day(
-        self, appliance_id: str, day_start: datetime.datetime
+    async def async_get_consumption_data(
+        self,
+        appliance_id: str,
+        start_utc: datetime.datetime,
+        end_utc: datetime.datetime,
     ) -> dict:
-        """Get the energy consumption of one local calendar day.
+        """Get the daily energy consumption records between two UTC times.
 
-        ``day_start`` must be a timezone aware local midnight. The API expects
-        UTC timestamps (``Z``); the window is converted so that it covers the
-        local day (00:00-24:00 local), the same day the Remeha app shows.
+        The cloud aggregates consumption per UTC calendar day: every record
+        covers one UTC day (00:00-24:00 UTC) and carries a ``timeStamp`` on
+        that UTC date. A window that starts in the middle of a UTC day still
+        returns the whole bucket of that day, so callers must request whole
+        UTC days and pick the records by the date of their ``timeStamp``.
         """
-        start_utc = day_start.astimezone(datetime.timezone.utc)
-        end_utc = (day_start + datetime.timedelta(days=1)).astimezone(
-            datetime.timezone.utc
-        ) - datetime.timedelta(seconds=1)
         fmt = "%Y-%m-%d %H:%M:%S.%fZ"
+        start_utc = start_utc.astimezone(datetime.timezone.utc)
+        end_utc = end_utc.astimezone(datetime.timezone.utc)
         response = await self._async_api_request(
             "GET",
             f"/appliances/{appliance_id}/energyconsumption/daily"
@@ -159,9 +162,12 @@ class RemehaHomeAPI:
         return await response.json()
 
     async def async_get_consumption_data_for_today(self, appliance_id: str) -> dict:
-        """Get the energy consumption of the current local day."""
-        return await self.async_get_consumption_data_for_day(
-            appliance_id, dt_util.start_of_local_day()
+        """Get the energy consumption of the current UTC day."""
+        day = dt_util.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+        return await self.async_get_consumption_data(
+            appliance_id,
+            day,
+            day + datetime.timedelta(days=1) - datetime.timedelta(seconds=1),
         )
 
 

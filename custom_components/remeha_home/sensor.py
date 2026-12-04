@@ -118,15 +118,20 @@ class RemehaHomeSensor(CoordinatorEntity, SensorEntity):
 class RemehaHomeEnergyTotalSensor(CoordinatorEntity, RestoreSensor):
     """Lifetime energy counter built from the daily consumption values.
 
-    The cloud reports the consumption of a day as a value that grows during
-    the day, with a delay of 1-2 hours. The last hours of a day therefore
-    arrive after local midnight, when the "today" value has already reset.
-    This sensor remembers the last value seen for today and yesterday and adds
-    every increase of either day to a total that never resets.
+    The cloud reports the consumption of a UTC day as a value that grows
+    during the day, with a delay of 1-2 hours. The last hours of a day
+    therefore arrive after the day has ended, when the "today" value has
+    already reset. This sensor remembers the last value seen for today and
+    yesterday and adds every increase of either day to a total that never
+    resets.
     """
 
+    # Days in last_daily_values are UTC dates since 0.3.1 (0.3.0 used local
+    # dates with values of the wrong day); other bases are discarded.
+    _DAY_BASIS = "utc"
+
     _attr_has_entity_name = True
-    _unrecorded_attributes = frozenset({"last_daily_values"})
+    _unrecorded_attributes = frozenset({"last_daily_values", "day_basis"})
 
     def __init__(
         self,
@@ -143,6 +148,7 @@ class RemehaHomeEnergyTotalSensor(CoordinatorEntity, RestoreSensor):
         )
         self._total: float | None = None
         self._seen: dict[str, float] = {}
+        self._baseline_needed = False
 
     async def async_added_to_hass(self) -> None:
         """Restore the total and the last daily values."""
@@ -154,7 +160,11 @@ class RemehaHomeEnergyTotalSensor(CoordinatorEntity, RestoreSensor):
                 self._total = None
         if (state := await self.async_get_last_state()) is not None:
             seen = state.attributes.get("last_daily_values")
-            if isinstance(seen, dict):
+            if state.attributes.get("day_basis") != self._DAY_BASIS:
+                # Values from an older version: keep the total, take a new
+                # baseline instead of comparing with days of another basis.
+                self._baseline_needed = self._total is not None
+            elif isinstance(seen, dict):
                 self._seen = {str(k): float(v) for k, v in seen.items()}
         self._process()
 
@@ -171,15 +181,16 @@ class RemehaHomeEnergyTotalSensor(CoordinatorEntity, RestoreSensor):
                 appliance.get("consumptionDataYesterday"),
                 appliance.get("consumptionData"),
             )
-            if r and r.get("localDate")
+            if r and r.get("day")
         ]
         if not records:
             return
-        first_run = self._total is None
-        if first_run:
+        first_run = self._total is None or self._baseline_needed
+        self._baseline_needed = False
+        if self._total is None:
             self._total = 0.0
         for record in records:
-            day = record["localDate"]
+            day = record["day"]
             try:
                 value = float(record.get(self.entity_description.key) or 0.0)
             except (TypeError, ValueError):
@@ -193,7 +204,7 @@ class RemehaHomeEnergyTotalSensor(CoordinatorEntity, RestoreSensor):
                 self._total = round(self._total + value - previous, 3)
             self._seen[day] = max(value, self._seen.get(day, value))
         # Keep only the days still reported by the coordinator
-        keep = {r["localDate"] for r in records}
+        keep = {r["day"] for r in records}
         self._seen = {d: v for d, v in self._seen.items() if d in keep}
 
     @property
@@ -204,7 +215,7 @@ class RemehaHomeEnergyTotalSensor(CoordinatorEntity, RestoreSensor):
     @property
     def extra_state_attributes(self):
         """Expose the per-day values used to compute the total."""
-        return {"last_daily_values": dict(self._seen)}
+        return {"last_daily_values": dict(self._seen), "day_basis": self._DAY_BASIS}
 
     @property
     def device_info(self) -> DeviceInfo:

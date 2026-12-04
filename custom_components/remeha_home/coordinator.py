@@ -133,11 +133,19 @@ class RemehaHomeUpdateCoordinator(DataUpdateCoordinator):
                 >= timedelta(minutes=14, seconds=45)
             ):
                 try:
-                    today_start = dt_util.start_of_local_day()
-                    consumption_data = (
-                        await self.api.async_get_consumption_data_for_day(
-                            appliance_id, today_start
-                        )
+                    # The cloud keeps one record per UTC day. Yesterday is
+                    # requested as well: the cloud reports with a delay of
+                    # 1-2 h, so the last hours of a day only show up after
+                    # the day has ended. The lifetime counters use it to
+                    # avoid losing that consumption.
+                    today_utc = dt_util.utcnow().replace(
+                        hour=0, minute=0, second=0, microsecond=0
+                    )
+                    yesterday_utc = today_utc - timedelta(days=1)
+                    consumption_data = await self.api.async_get_consumption_data(
+                        appliance_id,
+                        yesterday_utc,
+                        today_utc + timedelta(days=1) - timedelta(seconds=1),
                     )
                     _LOGGER.debug(
                         "Requested consumption data for appliance %s: %s",
@@ -145,23 +153,10 @@ class RemehaHomeUpdateCoordinator(DataUpdateCoordinator):
                         consumption_data,
                     )
                     self.appliance_consumption_data[appliance_id] = (
-                        self._first_record(consumption_data, today_start)
-                    )
-
-                    # Yesterday is fetched as well: the cloud reports with a
-                    # delay of 1-2 h, so the last hours of a day only show up
-                    # after local midnight. The lifetime counters use it to
-                    # avoid losing that consumption.
-                    yesterday_start = dt_util.start_of_local_day(
-                        today_start - timedelta(hours=12)
-                    )
-                    consumption_yesterday = (
-                        await self.api.async_get_consumption_data_for_day(
-                            appliance_id, yesterday_start
-                        )
+                        self._record_for_day(consumption_data, today_utc)
                     )
                     self.appliance_consumption_data_yesterday[appliance_id] = (
-                        self._first_record(consumption_yesterday, yesterday_start)
+                        self._record_for_day(consumption_data, yesterday_utc)
                     )
 
                     self.appliance_last_consumption_data_update[appliance_id] = now
@@ -257,15 +252,23 @@ class RemehaHomeUpdateCoordinator(DataUpdateCoordinator):
         return device_id
 
     @staticmethod
-    def _first_record(response: dict, day_start: datetime) -> dict:
-        """Return the consumption record of a day, tagged with its local date."""
-        records = response.get("data") or []
-        record = dict(records[0]) if records else dict(EMPTY_CONSUMPTION)
-        if not records:
-            # Normal shortly after midnight, before the first consumption of
-            # the new day is reported.
-            _LOGGER.debug("No consumption data found for %s", day_start.date())
-        record["localDate"] = day_start.date().isoformat()
+    def _record_for_day(response: dict, day: datetime) -> dict:
+        """Return the record of one UTC day, tagged with that date.
+
+        Records are matched by the date of their ``timeStamp``; the record of
+        the current day carries the time of its last reported hour.
+        """
+        wanted = day.date().isoformat()
+        record = None
+        for item in response.get("data") or []:
+            if str(item.get("timeStamp", ""))[:10] == wanted:
+                record = dict(item)
+        if record is None:
+            # Normal shortly after the start of a UTC day, before the first
+            # consumption of the new day is reported.
+            _LOGGER.debug("No consumption data found for %s", wanted)
+            record = dict(EMPTY_CONSUMPTION)
+        record["day"] = wanted
         return record
 
     def get_by_id(self, item_id: str):
