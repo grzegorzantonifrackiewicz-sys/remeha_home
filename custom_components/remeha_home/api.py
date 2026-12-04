@@ -16,6 +16,7 @@ from homeassistant.helpers.config_entry_oauth2_flow import (
     OAuth2Session,
 )
 from homeassistant.exceptions import ConfigEntryAuthFailed
+import homeassistant.util.dt as dt_util
 
 from .const import DOMAIN
 
@@ -135,22 +136,33 @@ class RemehaHomeAPI:
         response.raise_for_status()
         return await response.json()
 
-    async def async_get_consumption_data_for_today(self, appliance_id: str) -> dict:
-        """Get technical information for an appliance."""
-        today = datetime.datetime.now().replace(
-            hour=0, minute=0, second=0, microsecond=0
-        )
-        end_of_today = today + datetime.timedelta(hours=23, minutes=59, seconds=59)
+    async def async_get_consumption_data_for_day(
+        self, appliance_id: str, day_start: datetime.datetime
+    ) -> dict:
+        """Get the energy consumption of one local calendar day.
 
-        today_string = today.strftime("%Y-%m-%d %H:%M:%S.%fZ")
-        end_of_today_string = end_of_today.strftime("%Y-%m-%d %H:%M:%S.%fZ")
-
+        ``day_start`` must be a timezone aware local midnight. The API expects
+        UTC timestamps (``Z``); the window is converted so that it covers the
+        local day (00:00-24:00 local), the same day the Remeha app shows.
+        """
+        start_utc = day_start.astimezone(datetime.timezone.utc)
+        end_utc = (day_start + datetime.timedelta(days=1)).astimezone(
+            datetime.timezone.utc
+        ) - datetime.timedelta(seconds=1)
+        fmt = "%Y-%m-%d %H:%M:%S.%fZ"
         response = await self._async_api_request(
             "GET",
-            f"/appliances/{appliance_id}/energyconsumption/daily?startDate={today_string}&endDate={end_of_today_string}",
+            f"/appliances/{appliance_id}/energyconsumption/daily"
+            f"?startDate={start_utc.strftime(fmt)}&endDate={end_utc.strftime(fmt)}",
         )
         response.raise_for_status()
         return await response.json()
+
+    async def async_get_consumption_data_for_today(self, appliance_id: str) -> dict:
+        """Get the energy consumption of the current local day."""
+        return await self.async_get_consumption_data_for_day(
+            appliance_id, dt_util.start_of_local_day()
+        )
 
 
 class RemehaHomeAuthFailed(Exception):

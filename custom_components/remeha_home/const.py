@@ -86,6 +86,26 @@ APPLIANCE_SENSOR_TYPES = [
     ),
 ]
 
+# Lifetime counters built from the daily consumption of today and yesterday.
+# Unlike "consumptionData.*" (reset every day, reported with a delay) they
+# never lose the consumption that is reported after midnight.
+APPLIANCE_ENERGY_TOTAL_TYPES = [
+    SensorEntityDescription(
+        key="heatingEnergyConsumed",
+        name="Heating Energy Consumed Total",
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        device_class=SensorDeviceClass.ENERGY,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+    ),
+    SensorEntityDescription(
+        key="hotWaterEnergyConsumed",
+        name="Hot Water Energy Consumed Total",
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        device_class=SensorDeviceClass.ENERGY,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+    ),
+]
+
 CLIMATE_ZONE_SENSOR_TYPES = [
     SensorEntityDescription(
         key="nextSetpoint",

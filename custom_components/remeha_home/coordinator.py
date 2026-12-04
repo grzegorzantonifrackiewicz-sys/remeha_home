@@ -14,6 +14,8 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.exceptions import ConfigEntryAuthFailed
 
+import homeassistant.util.dt as dt_util
+
 from .api import RemehaHomeAPI
 from .const import DOMAIN
 
@@ -55,6 +57,7 @@ class RemehaHomeUpdateCoordinator(DataUpdateCoordinator):
         self.device_info = {}
         self.technical_info = {}
         self.appliance_consumption_data = {}
+        self.appliance_consumption_data_yesterday = {}
         self.appliance_last_consumption_data_update = {}
         # Device registry ids of the appliances, used as via_device_id of the zones
         self._appliance_device_ids: dict[str, str] = {}
@@ -130,9 +133,10 @@ class RemehaHomeUpdateCoordinator(DataUpdateCoordinator):
                 >= timedelta(minutes=14, seconds=45)
             ):
                 try:
+                    today_start = dt_util.start_of_local_day()
                     consumption_data = (
-                        await self.api.async_get_consumption_data_for_today(
-                            appliance_id
+                        await self.api.async_get_consumption_data_for_day(
+                            appliance_id, today_start
                         )
                     )
                     _LOGGER.debug(
@@ -140,20 +144,25 @@ class RemehaHomeUpdateCoordinator(DataUpdateCoordinator):
                         appliance_id,
                         consumption_data,
                     )
+                    self.appliance_consumption_data[appliance_id] = (
+                        self._first_record(consumption_data, today_start)
+                    )
 
-                    if len(consumption_data["data"]) > 0:
-                        self.appliance_consumption_data[appliance_id] = (
-                            consumption_data["data"][0]
+                    # Yesterday is fetched as well: the cloud reports with a
+                    # delay of 1-2 h, so the last hours of a day only show up
+                    # after local midnight. The lifetime counters use it to
+                    # avoid losing that consumption.
+                    yesterday_start = dt_util.start_of_local_day(
+                        today_start - timedelta(hours=12)
+                    )
+                    consumption_yesterday = (
+                        await self.api.async_get_consumption_data_for_day(
+                            appliance_id, yesterday_start
                         )
-                    else:
-                        # Normal shortly after midnight, before the first
-                        # consumption of the new day is reported.
-                        _LOGGER.debug(
-                            "No consumption data found for appliance %s", appliance_id
-                        )
-                        self.appliance_consumption_data[appliance_id] = dict(
-                            EMPTY_CONSUMPTION
-                        )
+                    )
+                    self.appliance_consumption_data_yesterday[appliance_id] = (
+                        self._first_record(consumption_yesterday, yesterday_start)
+                    )
 
                     self.appliance_last_consumption_data_update[appliance_id] = now
                 except (ClientResponseError, ClientError, TimeoutError) as err:
@@ -166,6 +175,9 @@ class RemehaHomeUpdateCoordinator(DataUpdateCoordinator):
             # Get the cached consumption data for the appliance or use default values
             appliance["consumptionData"] = self.appliance_consumption_data.get(
                 appliance_id, dict(EMPTY_CONSUMPTION)
+            )
+            appliance["consumptionDataYesterday"] = (
+                self.appliance_consumption_data_yesterday.get(appliance_id)
             )
 
             self.device_info[appliance_id] = DeviceInfo(
@@ -243,6 +255,18 @@ class RemehaHomeUpdateCoordinator(DataUpdateCoordinator):
             )
             device_id = self._appliance_device_ids[appliance_id] = device.id
         return device_id
+
+    @staticmethod
+    def _first_record(response: dict, day_start: datetime) -> dict:
+        """Return the consumption record of a day, tagged with its local date."""
+        records = response.get("data") or []
+        record = dict(records[0]) if records else dict(EMPTY_CONSUMPTION)
+        if not records:
+            # Normal shortly after midnight, before the first consumption of
+            # the new day is reported.
+            _LOGGER.debug("No consumption data found for %s", day_start.date())
+        record["localDate"] = day_start.date().isoformat()
+        return record
 
     def get_by_id(self, item_id: str):
         """Return item with the specified item id."""

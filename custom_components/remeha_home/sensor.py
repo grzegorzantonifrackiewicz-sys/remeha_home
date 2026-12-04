@@ -5,18 +5,20 @@ import logging
 
 
 from homeassistant.components.sensor import (
+    RestoreSensor,
     SensorDeviceClass,
     SensorEntity,
     SensorEntityDescription,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 import homeassistant.util.dt as dt_util
 
 from .const import (
+    APPLIANCE_ENERGY_TOTAL_TYPES,
     APPLIANCE_SENSOR_TYPES,
     CLIMATE_ZONE_SENSOR_TYPES,
     DOMAIN,
@@ -39,6 +41,12 @@ async def async_setup_entry(
         for entity_description in APPLIANCE_SENSOR_TYPES:
             entities.append(
                 RemehaHomeSensor(coordinator, appliance_id, entity_description)
+            )
+        for entity_description in APPLIANCE_ENERGY_TOTAL_TYPES:
+            entities.append(
+                RemehaHomeEnergyTotalSensor(
+                    coordinator, appliance_id, entity_description
+                )
             )
 
         for climate_zone in appliance["climateZones"]:
@@ -100,6 +108,103 @@ class RemehaHomeSensor(CoordinatorEntity, SensorEntity):
             )
 
         return value
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        """Return device info for this device."""
+        return self.coordinator.get_device_info(self.item_id)
+
+
+class RemehaHomeEnergyTotalSensor(CoordinatorEntity, RestoreSensor):
+    """Lifetime energy counter built from the daily consumption values.
+
+    The cloud reports the consumption of a day as a value that grows during
+    the day, with a delay of 1-2 hours. The last hours of a day therefore
+    arrive after local midnight, when the "today" value has already reset.
+    This sensor remembers the last value seen for today and yesterday and adds
+    every increase of either day to a total that never resets.
+    """
+
+    _attr_has_entity_name = True
+    _unrecorded_attributes = frozenset({"last_daily_values"})
+
+    def __init__(
+        self,
+        coordinator: RemehaHomeUpdateCoordinator,
+        item_id: str,
+        entity_description: SensorEntityDescription,
+    ) -> None:
+        """Create a Remeha Home lifetime energy sensor."""
+        super().__init__(coordinator)
+        self.entity_description = entity_description
+        self.item_id = item_id
+        self._attr_unique_id = "_".join(
+            [DOMAIN, self.item_id, "total", entity_description.key]
+        )
+        self._total: float | None = None
+        self._seen: dict[str, float] = {}
+
+    async def async_added_to_hass(self) -> None:
+        """Restore the total and the last daily values."""
+        await super().async_added_to_hass()
+        if (last := await self.async_get_last_sensor_data()) is not None:
+            try:
+                self._total = float(last.native_value)
+            except (TypeError, ValueError):
+                self._total = None
+        if (state := await self.async_get_last_state()) is not None:
+            seen = state.attributes.get("last_daily_values")
+            if isinstance(seen, dict):
+                self._seen = {str(k): float(v) for k, v in seen.items()}
+        self._process()
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        self._process()
+        super()._handle_coordinator_update()
+
+    def _process(self) -> None:
+        appliance = self.coordinator.get_by_id(self.item_id) or {}
+        records = [
+            r
+            for r in (
+                appliance.get("consumptionDataYesterday"),
+                appliance.get("consumptionData"),
+            )
+            if r and r.get("localDate")
+        ]
+        if not records:
+            return
+        first_run = self._total is None
+        if first_run:
+            self._total = 0.0
+        for record in records:
+            day = record["localDate"]
+            try:
+                value = float(record.get(self.entity_description.key) or 0.0)
+            except (TypeError, ValueError):
+                continue
+            previous = self._seen.get(day)
+            if previous is None:
+                # A new day starts at 0; on the very first run only take a
+                # baseline so that history is not counted twice.
+                previous = value if first_run else 0.0
+            if value > previous:
+                self._total = round(self._total + value - previous, 3)
+            self._seen[day] = max(value, self._seen.get(day, value))
+        # Keep only the days still reported by the coordinator
+        keep = {r["localDate"] for r in records}
+        self._seen = {d: v for d, v in self._seen.items() if d in keep}
+
+    @property
+    def native_value(self):
+        """Return the lifetime total."""
+        return self._total
+
+    @property
+    def extra_state_attributes(self):
+        """Expose the per-day values used to compute the total."""
+        return {"last_daily_values": dict(self._seen)}
 
     @property
     def device_info(self) -> DeviceInfo:
